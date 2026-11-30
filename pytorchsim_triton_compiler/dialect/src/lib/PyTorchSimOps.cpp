@@ -169,6 +169,35 @@ void DotOp::getEffects(EffectList &effects) {
   addOnBuffer(effects, MemoryEffects::Write::get(), getInitMutable());
 }
 
+LogicalResult DotScaledOp::verify() {
+  auto a = cast<ShapedType>(getA().getType());
+  auto sa = cast<ShapedType>(getAScale().getType());
+  auto b = cast<ShapedType>(getB().getType());
+  auto sb = cast<ShapedType>(getBScale().getType());
+  auto c = cast<ShapedType>(getInit().getType());
+  int64_t r = c.getRank();
+  if (r < 2 || a.getRank() != r || sa.getRank() != r || b.getRank() != r || sb.getRank() != r)
+    return emitOpError("a, a_scale, b, b_scale and init share one rank of two or more");
+  if (auto maps = getIndexingMaps(); maps && maps->size() != 5) {
+    return emitOpError("states a map for each of a, a_scale, b, b_scale and init");
+  }
+  if (getLogicalK() <= 0 || getLogicalK() % 32 != 0)
+    return emitOpError("logical_k must be a positive multiple of 32");
+  if (getNumResults() == 1 && getResult().getType() != getInit().getType())
+    return emitOpError("the product it yields is not the init's type");
+  return success();
+}
+
+void DotScaledOp::getEffects(EffectList &effects) {
+  effects.emplace_back(MemoryEffects::Write::get(), UnitState::get());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getAMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getAScaleMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getBMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getBScaleMutable());
+  addOnBuffer(effects, MemoryEffects::Read::get(), getInitMutable());
+  addOnBuffer(effects, MemoryEffects::Write::get(), getInitMutable());
+}
+
 /// Occupies the unit that carries it in every form; on buffers reads `src` and writes part of
 /// `dst`, which it also reads since a window or broadcast leaves the rest of `dst` as it was.
 void ConvertLayoutOp::getEffects(EffectList &effects) {

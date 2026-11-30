@@ -250,6 +250,49 @@ void anchorDot(DotOp dot, unsigned lanes, bool turned) {
   dot.erase();
 }
 
+LogicalResult anchorDotScaled(DotScaledOp dot, unsigned lanes) {
+  if (dot.getAElemType() != ScaleDotElemType::E2M1 || dot.getBElemType() != ScaleDotElemType::E2M1)
+    return dot.emitError("pytorchsim-anchor-layouts: only e2m1 x e2m1 dot_scaled is supported");
+  if (!dot.getAScale() || !dot.getBScale())
+    return dot.emitError("pytorchsim-anchor-layouts: dot_scaled requires both a_scale and b_scale");
+  if (!dot.getLhsKPack() || !dot.getRhsKPack())
+    return dot.emitError("pytorchsim-anchor-layouts: only lhs_k_pack=true and rhs_k_pack=true are supported");
+  auto ct = cast<RankedTensorType>(dot.getC().getType());
+  if (ct.getRank() != 2)
+    return dot.emitError("pytorchsim-anchor-layouts: dot_scaled expects rank-2 tensors");
+
+  OpBuilder b(dot);
+  Location loc = dot.getLoc();
+  constexpr unsigned rowAxis = 0, colAxis = 1;
+  auto laid = [&](Value v, unsigned axis) {
+    return convertTo(b, loc, v, laneLayoutOf(cast<RankedTensorType>(v.getType()), axis, lanes));
+  };
+  Value a = laid(dot.getA(), rowAxis), aScale = laid(dot.getAScale(), rowAxis);
+  Value bv = laid(dot.getB(), colAxis), bScale = laid(dot.getBScale(), rowAxis);
+
+  Value c;
+  if (isZeroSplat(dot.getC())) {
+    auto t = ct.cloneWithEncoding(laneLayoutOf(ct, colAxis, lanes));
+    Type elt = t.getElementType();
+    Value zero = arith::ConstantOp::create(b, loc, elt, cast<TypedAttr>(b.getZeroAttr(elt)));
+    Value empty = tensor::EmptyOp::create(b, loc, t, ValueRange{});
+    c = linalg::FillOp::create(b, loc, ValueRange{zero}, ValueRange{empty}).result();
+  } else {
+    c = laid(dot.getC(), colAxis);
+  }
+  int64_t logicalK = cast<RankedTensorType>(dot.getA().getType()).getShape()[1] * 2;
+  ArrayAttr maps;
+  auto product = ::pytorchsim::DotScaledOp::create(
+      b, loc, c.getType(), a, aScale, bv, bScale, c,
+      b.getStringAttr("e2m1"), b.getStringAttr("e2m1"),
+      b.getI64IntegerAttr(logicalK),
+      b.getBoolAttr(dot.getLhsKPack()), b.getBoolAttr(dot.getRhsKPack()), maps);
+  auto back = ConvertLayoutOp::create(b, loc, dot.getType(), product.getResult());
+  dot.replaceAllUsesWith(back.getResult());
+  dot.erase();
+  return success();
+}
+
 // The layout an anchor already fixed for v: the product of a pytorchsim.dot that reaches v through
 // elementwise ops of v's shape, when exactly one such layout does.
 Attribute anchoredLayout(Value v) {
@@ -263,7 +306,8 @@ Attribute anchoredLayout(Value v) {
     if (!def || !seen.insert(def).second)
       continue;
     if (auto cvt = dyn_cast<ConvertLayoutOp>(def)) {
-      if (cvt.getSrc().getDefiningOp<::pytorchsim::DotOp>()) {
+      if (isa_and_nonnull<::pytorchsim::DotOp, ::pytorchsim::DotScaledOp>(
+        cvt.getSrc().getDefiningOp())) {
         Attribute enc = cvt.getSrc().getType().getEncoding();
         clash = found && found != enc;
         found = enc;
@@ -735,6 +779,7 @@ public:
       return signalPassFailure();
     }
     SmallVector<DotOp> dots;
+    SmallVector<DotScaledOp> dotScaledOps;
     SmallVector<ReduceOp> reduces;
     SmallVector<ReshapeOp> reshapes;
     SmallVector<ScanOp> scans;
@@ -757,6 +802,8 @@ public:
         reduces.push_back(r);
       else if (auto s = dyn_cast<ReshapeOp>(op))
         reshapes.push_back(s);
+      else if (auto ds = dyn_cast<DotScaledOp>(op))
+        dotScaledOps.push_back(ds);
     });
     for (::pytorchsim::external::LayoutConstraintOp c : constraints)
       if (failed(anchorConstraint(c, lanes)))
@@ -767,6 +814,9 @@ public:
     DenseSet<Operation *> turned = turnedDots(dots, lanes);
     for (DotOp d : dots)
       anchorDot(d, lanes, turned.contains(d));
+    for (DotScaledOp ds : dotScaledOps)
+      if (failed(anchorDotScaled(ds, lanes)))
+        return signalPassFailure();
     for (ReshapeOp s : reshapes)
       anchorReorderReshape(s);
     for (CatOp c : cats)

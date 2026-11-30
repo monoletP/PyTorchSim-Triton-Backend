@@ -90,6 +90,26 @@ def PyTorchSim_DotOp : PyTorchSim_Op<"dot", [DestinationStyleOpInterface, PyTorc
   }];
 }
 
+def PyTorchSim_DotScaledOp : PyTorchSim_Op<"dot_scaled", [DestinationStyleOpInterface, PyTorchSim_LayoutAnchor,
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "One microscaled product on the matrix unit: init + scale(a, a_scale) x scale(b, b_scale).";
+  let description = [{
+    TritonGPU's tt.dot_scaled made this machine's own op where its layouts are decided: packed A/B,
+    their block scales, and the FP32 init each carry the machine's lane layout through layout
+    materialization and bufferization. `logical_k` records the unpacked K extent.
+  }];
+  let arguments = (ins AnyShaped:$a, AnyShaped:$a_scale, AnyShaped:$b, AnyShaped:$b_scale, AnyShaped:$init,
+                       StrAttr:$lhs_format, StrAttr:$rhs_format, I64Attr:$logical_k,
+                       DefaultValuedAttr<BoolAttr, "true">:$lhs_k_pack,
+                       DefaultValuedAttr<BoolAttr, "true">:$rhs_k_pack,
+                       OptionalAttr<AffineMapArrayAttr>:$indexing_maps);
+  let results = (outs Optional<AnyRankedTensor>:$result);
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::MutableOperandRange getDpsInitsMutable() { return getInitMutable(); }
+  }];
+}
+
 def PyTorchSim_GatherOp : PyTorchSim_Op<"gather", [DestinationStyleOpInterface,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Each element of a tile taken from another along one axis, at the place an index tile names.";

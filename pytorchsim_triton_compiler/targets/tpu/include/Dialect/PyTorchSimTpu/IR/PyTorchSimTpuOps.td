@@ -122,6 +122,24 @@ def PyTorchSimTpu_MxuPopOp : PyTorchSimTpu_Op<"mxu.pop"> {
   let results = (outs AnyVectorOfAnyRank:$rows);
 }
 
+def PyTorchSimTpu_MxuPrepMxOp : PyTorchSimTpu_Op<"mxu.prep_mx"> {
+  let summary = "Holds the upper N-column half of an MXFP4 weight block and its E8M0 scales (vmatprep_mx).";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyVectorOfAnyRank:$scales, AnyTypeOf<[I32, I64]>:$vl,
+                       OptionalAttr<I64Attr>:$array);
+}
+
+def PyTorchSimTpu_MxuPushMxOp : PyTorchSimTpu_Op<"mxu.push_mx"> {
+  let summary = "Stages a K=32 MXFP4 weight block and its E8M0 scales (vmatpush_mx).";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyVectorOfAnyRank:$scales, AnyTypeOf<[I32, I64]>:$vl,
+                       OptionalAttr<I64Attr>:$array);
+}
+
+def PyTorchSimTpu_MxuMatmulMxOp : PyTorchSimTpu_Op<"mxu.matmul_mx"> {
+  let summary = "Computes a K=32 MXFP4 block with per-row E8M0 scales (vmatmul_mx); `latch` makes staged weights active.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyVectorOfAnyRank:$scales, AnyTypeOf<[I32, I64]>:$vl, BoolAttr:$latch,
+                       OptionalAttr<I64Attr>:$array);
+}
+
 def PyTorchSimTpu_XluSetPatternOp : PyTorchSimTpu_Op<"xlu.set_pattern"> {
   let summary = "Sets the source lane of each lane for the permutes pushed after it (xlu_set_pattern).";
   let arguments = (ins AnyVectorOfAnyRank:$lanes, AnyTypeOf<[I32, I64]>:$vl);

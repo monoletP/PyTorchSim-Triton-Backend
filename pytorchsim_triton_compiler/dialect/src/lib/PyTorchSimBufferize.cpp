@@ -132,6 +132,7 @@ void registerBufferizableOpInterfaceExternalModels(DialectRegistry &registry) {
     ConvertLayoutOp::attachInterface<DpsOpInterface<ConvertLayoutOp>>(*ctx);
     GatherOp::attachInterface<DpsOpInterface<GatherOp>>(*ctx);
     DotOp::attachInterface<DpsOpInterface<DotOp>>(*ctx);
+    DotScaledOp::attachInterface<DpsOpInterface<DotScaledOp>>(*ctx);
   });
   registry.addExtension(+[](MLIRContext *ctx, external::PyTorchSimExternDialect *) {
     external::VcixOp::attachInterface<VcixOpInterface>(*ctx);
