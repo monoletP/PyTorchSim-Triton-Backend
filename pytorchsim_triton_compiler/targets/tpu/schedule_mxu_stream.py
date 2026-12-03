@@ -15,13 +15,13 @@ from ...dialect.pytorchsim import LaneIdOp  # noqa: E402
 from ...passes.utils.ir_utils import const_index, const_int, producer, trip_count, walk
 from .pack import PACK_OP  # noqa: E402
 from . import mxu  # noqa: E402
-from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp  # noqa: E402
+from .pytorchsim_tpu import MxuMatmulOp, MxuPopOp, MxuPrepOp, MxuPushOp, MxuPrepMxOp, MxuPushMxOp, MxuMatmulMxOp  # noqa: E402
 from ...passes import pass_name  # noqa: E402
 
 NAME = pass_name(__name__)
 
 MXU_OPS = frozenset((MxuPrepOp.OPERATION_NAME, MxuPushOp.OPERATION_NAME, MxuMatmulOp.OPERATION_NAME,
-                     MxuPopOp.OPERATION_NAME))
+                     MxuPopOp.OPERATION_NAME, MxuPrepMxOp.OPERATION_NAME, MxuPushMxOp.OPERATION_NAME, MxuMatmulMxOp.OPERATION_NAME))
 
 
 def run(module, **_):

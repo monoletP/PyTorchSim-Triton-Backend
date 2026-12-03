@@ -17,7 +17,7 @@ from ..utils.linear_layout import (
 
 kHandled = ("tensor.empty", "tensor.splat", "bufferization.alloc_tensor", "linalg.generic",
             "linalg.fill", "linalg.transpose", "linalg.broadcast",
-            "linalg.reduce", "pytorchsim.dot", "tensor.collapse_shape",
+            "linalg.reduce", "pytorchsim.dot", "pytorchsim.dot_scaled", "tensor.collapse_shape",
             "tensor.expand_shape", "tensor.reshape", "scf.for", "scf.yield", "scf.while",
             "scf.condition", "scf.if", "tensor.extract_slice",
             "tensor.insert_slice", "tensor.extract", "tensor.insert",
@@ -1901,7 +1901,7 @@ def _rewrite_types(module, perms, named):
             value.set_type(_get_permuted(value.type, p))
     for func in funcs(module):
         for raw in walk(func.operation):
-            if name_of(op_of(raw)) in ("linalg.generic", "pytorchsim.dot"):
+            if name_of(op_of(raw)) in ("linalg.generic", "pytorchsim.dot", "pytorchsim.dot_scaled"):
                 _rewrite_maps(op_of(raw), perms)
 
 
@@ -1933,6 +1933,8 @@ def _rewrite_maps(op, perms):
     maps = indexing_maps(op)
     if maps is None and name_of(op) == "pytorchsim.dot":
         maps = _get_matmul_maps()
+    elif maps is None and name_of(op) == "pytorchsim.dot_scaled":
+        maps = _get_dot_scaled_maps()
     out = []
     for k, m in enumerate(maps):
         v = op.operands[k]
@@ -1949,6 +1951,14 @@ def _get_matmul_maps():
     from mlir.ir import AffineDimExpr, AffineMap
     m, n, k = (AffineDimExpr.get(i) for i in range(3))
     return [AffineMap.get(3, 0, [m, k]), AffineMap.get(3, 0, [k, n]),
+            AffineMap.get(3, 0, [m, n])]
+
+
+def _get_dot_scaled_maps():
+    from mlir.ir import AffineDimExpr, AffineMap
+    m, n, k = (AffineDimExpr.get(i) for i in range(3))
+    return [AffineMap.get(3, 0, [m, k]), AffineMap.get(3, 0, [m, k]),
+            AffineMap.get(3, 0, [k, n]), AffineMap.get(3, 0, [n, k]),
             AffineMap.get(3, 0, [m, n])]
 
 
@@ -2398,6 +2408,8 @@ def _get_tied_init(op, r):
     if nm == pytorchsim.TransferOp.OPERATION_NAME:
         return pytorchsim.operand_number(op, "sram") if r == 0 else None
     if nm == pytorchsim.DotOp.OPERATION_NAME:
+        return pytorchsim.operand_number(op, "init") if r == 0 else None
+    if nm == pytorchsim.DotScaledOp.OPERATION_NAME:
         return pytorchsim.operand_number(op, "init") if r == 0 else None
     if nm == pytorchsim.GatherOp.OPERATION_NAME:
         return 2 if r == 0 else None

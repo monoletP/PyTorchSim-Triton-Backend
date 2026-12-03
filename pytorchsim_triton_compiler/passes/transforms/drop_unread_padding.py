@@ -784,7 +784,7 @@ def _tied_operand(o, i):
     """The operand `o` writes in place for its tensor result `i`, or None."""
     if o.name in _LINALG:
         return _n_ins(o) + i
-    if o.name in (_DOT, "pytorchsim.gather", "pytorchsim.convert_layout"):
+    if o.name in (_DOT, "pytorchsim.dot_scaled", "pytorchsim.gather", "pytorchsim.convert_layout"):
         from ...dialect.pytorchsim import operand_number
         return operand_number(o, {"pytorchsim.convert_layout": "dst"}.get(o.name, "init"))
     if o.name == _TRANSFER:

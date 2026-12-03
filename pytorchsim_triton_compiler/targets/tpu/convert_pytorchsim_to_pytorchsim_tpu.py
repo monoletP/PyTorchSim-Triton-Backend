@@ -5,10 +5,10 @@ gathers (lower_gather) and moves (lower_xlu_moves), then a round, clamp and cast
 (lower_round_convert) and the Misc unit's minimum and maximum (lower_extremes), last so that it takes those the
 rules before made too."""
 from ...passes.lower import ops_held
-from . import (lower_distributed_reduction, lower_extremes, lower_gather, lower_matmul, lower_round_convert,
+from . import (lower_distributed_reduction, lower_extremes, lower_gather, lower_matmul, lower_matmul_mx, lower_round_convert,
                lower_vector_functions, lower_xlu_moves)
 
-RULES = (lower_matmul, lower_vector_functions, lower_distributed_reduction, lower_gather, lower_xlu_moves,
+RULES = (lower_matmul, lower_matmul_mx, lower_vector_functions, lower_distributed_reduction, lower_gather, lower_xlu_moves,
          lower_round_convert, lower_extremes)
 
 

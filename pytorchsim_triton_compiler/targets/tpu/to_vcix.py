@@ -5,6 +5,7 @@ TO_VCIX, which convert-to-vcix applies; opcodes and immediates are the Coprocess
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
+MX_LATCH = 0x10 # a vmatmul_mx that first makes the staged weights active, at rd[4] (rd[3:0] the array)
 FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
 # An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
@@ -170,6 +171,16 @@ def _mxu(opcode, imm):
                                                                | _array(op))})
 
 
+def _mxu_mx(opcode, has_latch=False):
+    """MXU MXFP4 (examples/tpu/mxu.hpp): vmatmul_mx, vmatpush_mx, vmatprep_mx are sf.vc.vv opcodes 0, 1, 2;
+    vs2 holds 4 packed E2M1 words, vs1 holds the E8M0 scale, rd[3:0] is the array and rd[4] is MX_LATCH."""
+    def _encode(op):
+        words, scales, vl = op.operands
+        field = (MX_LATCH if has_latch and _bool(op.attributes["latch"]) else 0) | _array(op)
+        _intrinsic(op, "llvm.riscv.sf.vc.vv.se", [_const(_int_attr(64, opcode)), _const(_int_attr(64, field)), words, scales, vl])
+    return _encode
+
+
 def _mxu_pop(op):
     """vpop is sf.vc.v.i opcode 2, the upper columns' with SECOND, its format (0 singles, 1 int32) beside it, ADD
     with the next array's rows added (vpop.add), the array in rs2."""
@@ -241,6 +252,9 @@ TO_VCIX = {
     "pytorchsim_tpu.mxu.prep": _mxu(2, _prep_imm),
     "pytorchsim_tpu.mxu.push": _mxu(1, _push_imm),
     "pytorchsim_tpu.mxu.matmul": _mxu(0, _matmul_imm),
+    "pytorchsim_tpu.mxu.prep_mx": _mxu_mx(2),
+    "pytorchsim_tpu.mxu.push_mx": _mxu_mx(1),
+    "pytorchsim_tpu.mxu.matmul_mx": _mxu_mx(0, has_latch=True),
     "pytorchsim_tpu.mxu.pop": _mxu_pop,
     "pytorchsim_tpu.xlu.push": _xlu_push,
     "pytorchsim_tpu.xlu.pop": _xlu_pop,

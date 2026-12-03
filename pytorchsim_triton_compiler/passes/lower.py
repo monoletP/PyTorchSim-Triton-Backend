@@ -23,14 +23,14 @@ from .analysis import verify_supported_math, verify_spad_containment, verify_lan
 from .conversion import to_vcix, pytorchsim_extern_to_vcix
 from .utils.ir_utils import module_facts, walk
 from .utils.register_groups import LaneBroadcastRefused, LaneReductionRefused
-from ..dialect.pytorchsim import GatherOp, LaneIdOp
+from ..dialect.pytorchsim import DotScaledOp, GatherOp, LaneIdOp
 from .utils.bank_layout import DISTRIBUTED_REDUCTION_OP
 from ..targets.compiler import PassGateError
 from ..targets import target
 
 # Where the target's LOWER_PASSES run: every pytorchsim op its units compute is its own op after them.
 TARGET_LOWER = TargetPasses("LOWER_PASSES", matmul.MATMUL_OPS + (
-    LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME))
+    DotScaledOp.OPERATION_NAME, LaneIdOp.OPERATION_NAME, DISTRIBUTED_REDUCTION_OP, GatherOp.OPERATION_NAME))
 
 TO_CUSTOM = [
     TARGET_LOWER,

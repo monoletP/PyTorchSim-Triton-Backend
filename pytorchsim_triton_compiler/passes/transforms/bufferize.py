@@ -976,8 +976,8 @@ def _output_elements(op):
     """The elements `op` (a dot or a reduction) writes: its C, or its inits."""
     import math
     from mlir.ir import MemRefType
-    from ...dialect.pytorchsim import DotOp
-    outs = [op.operands[2]] if isinstance(op.opview, DotOp) else list(op.operands)[len(op.operands) // 2:]
+    from ...dialect.pytorchsim import DotOp, DotScaledOp
+    outs = [op.operands[2]] if isinstance(op.opview, DotOp) else [op.operands[4]] if isinstance(op.opview, DotScaledOp) else list(op.operands)[len(op.operands) // 2:]
     return sum(math.prod(MemRefType(v.type).shape) for v in outs)
 
 
@@ -985,9 +985,11 @@ def _read_operands(op):
     """The operand numbers of what `op` reads as a matmul operand or a reduction input: a dot's A and B, a
     linalg.reduce's inputs (its first half; the rest are its inits)."""
     from mlir.dialects import linalg
-    from ...dialect.pytorchsim import DotOp
+    from ...dialect.pytorchsim import DotOp, DotScaledOp
     if isinstance(op.opview, DotOp):
         return (0, 1)
+    if isinstance(op.opview, DotScaledOp):
+        return (0, 1, 2, 3)
     if isinstance(op.opview, linalg.ReduceOp):
         return range(len(op.operands) // 2)
     return ()

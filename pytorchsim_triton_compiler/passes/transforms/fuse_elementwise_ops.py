@@ -10,7 +10,7 @@ FENCE = "pytorchsim.fusion_fence"
 
 FORBIDS = (FENCE,)
 
-_ARRAY_OPS = ("pytorchsim.dot",)
+_ARRAY_OPS = ("pytorchsim.dot", "pytorchsim.dot_scaled")
 
 _RESHAPES = ("tensor.collapse_shape", "tensor.expand_shape", "tensor.reshape")
 
