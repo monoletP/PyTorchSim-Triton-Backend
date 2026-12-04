@@ -5,7 +5,8 @@ TO_VCIX, which convert-to-vcix applies; opcodes and immediates are the Coprocess
 SECOND = 4      # a vmatprep of an input, not of weights; a vpop of the upper columns
 ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and mxu1)
 LATCH = 4       # a vmatmul that first makes the staged weights the active
-MX_LATCH = 0x10 # a vmatmul_mx that first makes the staged weights active, at rd[4] (rd[3:0] the array)
+MX_LATCH = 0x10 # a vmatmul_mx that first makes the staged weights active, at rd[4] (rd[2:0] the array)
+MX_HOLD = 0x08  # a vmatmul_mx that accumulates in-MXU without emitting to output queues, at rd[3]
 FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
 # An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
@@ -177,6 +178,8 @@ def _mxu_mx(opcode, has_latch=False):
     def _encode(op):
         words, scales, vl = op.operands
         field = (MX_LATCH if has_latch and _bool(op.attributes["latch"]) else 0) | _array(op)
+        if has_latch and "hold" in op.attributes:
+            field |= MX_HOLD
         _intrinsic(op, "llvm.riscv.sf.vc.vv.se", [_const(_int_attr(64, opcode)), _const(_int_attr(64, field)), words, scales, vl])
     return _encode
 

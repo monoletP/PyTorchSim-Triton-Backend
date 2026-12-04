@@ -92,13 +92,10 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
         
     def _build_pop(p_n_panel, p_mt, dual):
         """Drain FP32 pops from the matrix unit into C's bank view."""
-        for row in range(0, lanes, pop_words):
-            m_base = p_mt * lanes + row
-            live = max(0, min(pop_words, M - m_base))
+        def _emit_step(m_base, live):
             for half in range(regs):
                 raw = MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32).result
-                raw1 = _on(MuxPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32), 1).result if dual else None
-                
+                raw1 = _on(MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32), 1).result if dual else None
                 nt = p_n_panel + half
                 if nt >= n_tiles or live == 0:
                     continue
@@ -108,11 +105,22 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
                 if live < pop_words:
                     got = vector.ExtractStridedSliceOp(
                         ir.VectorType.get([live], f32), got, [0], [live], [1]).result
-                at = [const_index(0), const_index(nt * M + m_base)]
+                off = (const_index(nt * M + m_base) if isinstance(m_base, int)
+                       else arith.AddIOp(const_index(nt * M), m_base).result)
+                at = [const_index(0), off]
                 old = transfer_read(got.type, c_bank, at, pad_f32, True)
                 transfer_write(arith.AddFOp(old, got).result, c_bank, at, True)
-                
-    
+
+        if p_mt * lanes + lanes <= M:
+            iv, inner = build_trip_loop(ir.InsertionPoint.current, lanes // pop_words)
+            with inner:
+                row = arith.MulIOp(iv, const_index(pop_words)).result
+                _emit_step(arith.AddIOp(const_index(p_mt * lanes), row).result, pop_words)
+        else:
+            for row in range(0, lanes, pop_words):
+                m_base = p_mt * lanes + row
+                _emit_step(m_base, max(0, min(pop_words, M - m_base)))
+
     with ir.InsertionPoint(op), op.location:
         a_bank = bank_view(a, lanes)
         as_bank = bank_view(a_scale, lanes)
@@ -127,33 +135,32 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
         vl_pop = arith.ConstantOp(i64, a64(pop_words)).result
         
         lag = max(1, queue_entries // lanes)
+        k_step = 2 if arrays >= 2 else 1
+        used_dual = k_step == 2 and k_blocks >= 2
         
         pending = deque()
 
         for n_panel in range(0, n_tiles, regs):
             has_upper = (n_panel + 1) < n_tiles
-            k_step = 2 if arrays >= 2 else 1
-            for kb in range(0, k_blocks, k_step):
-                dual = k_step == 2 and (kb + 1) < k_blocks
-                step = 2 if dual else 1
-                
-                # 1. Stage B weights + scales (R=2 requires prep_mx before push_mx)
-                for arr in range(step):
-                    if regs > 1:
-                        up_w, up_s = _load_block(b_bank, bs_bank, n_panel + 1, kb + arr) if has_upper else (zero_mx, zero_mx)
-                        _on(MxuPrepMxOp(up_w, up_s, vl_mx), arr)
-                    lo_w, lo_s = _load_block(b_bank, bs_bank, n_panel, kb + arr)
-                    _on(MxuPushMxOp(lo_w, lo_s, vl_mx), arr)
-
-                # 2. Stream A + scales and drain FP32 pops into C
-                for mt in range(m_tiles):
-                    if len(pending) >= lag:
-                        _build_pop(*pending.popleft())
+            for mt in range(m_tiles):
+                if len(pending) >= lag:
+                    _build_pop(*pending.popleft())
+                for kb in range(0, k_blocks, k_step):
+                    step = 2 if (k_step == 2 and (kb + 1) < k_blocks) else 1
                     
                     for arr in range(step):
+                        if regs > 1:
+                            up_w, up_s = _load_block(b_bank, bs_bank, n_panel + 1, kb + arr) if has_upper else (zero_mx, zero_mx)
+                            _on(MxuPrepMxOp(up_w, up_s, vl_mx), arr)
+                        lo_w, lo_s = _load_block(b_bank, bs_bank, n_panel, kb + arr)
+                        _on(MxuPushMxOp(lo_w, lo_s, vl_mx), arr)
+
                         a_w, a_s = _load_block(a_bank, as_bank, mt, kb + arr)
-                        _on(MxuMatmulMxOp(a_w, a_s, vl_mx, mt == 0), arr)
-                    pending.append((n_panel, mt, dual))
+                        mm_op = _on(MxuMatmulMxOp(a_w, a_s, vl_mx, True), arr)
+                        if (kb + arr + k_step) < k_blocks:
+                            mm_op.operation.attributes["hold"] = ir.UnitAttr.get()
+
+                pending.append((n_panel, mt, used_dual))
                     
         while pending:
             _build_pop(*pending.popleft())
