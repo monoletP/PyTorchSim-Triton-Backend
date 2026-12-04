@@ -17,6 +17,7 @@ from ...passes.utils.ir_utils import (
     const_index, transfer_read, transfer_write, zero_of, walk)  # noqa: E402
 from ...passes.utils.vcix import bitcast, i64 as a64  # noqa: E402
 from ...passes import pass_name  # noqa: E402
+from .lower_matmul import _on
 
 NAME = pass_name(__name__)
 
@@ -29,17 +30,24 @@ MX_BYTES = MX_WORDS * 4
 FORMAT_F32 = 0
 
 
+# Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
+# twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
+UNITS_KEY = "tpu_mxu_units"
+
+
 def run(module, *, subtarget, **_):
     lanes = subtarget.vector_lanes
     vlen = subtarget.vlen_bits
     regs = int(subtarget.vcix[MXU_REGISTERS_KEY])
+    queue_entries = int(subtarget.vcix["tpu_mxu_queue_entries"])
     dots = [o for o in walk(module.operation) if o.name == DotScaledOp.OPERATION_NAME]
+    arrays = int(subtarget.vcix.get(UNITS_KEY, 1))
     for op in dots:
-        _build_dot_scaled(op, lanes, vlen, regs)
+        _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays)
     return module
 
 
-def _build_dot_scaled(op, lanes, vlen, regs): 
+def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays): 
     from mlir.dialects import arith, vector
     a, a_scale, b, b_scale, c = op.operands
     K = ir.IntegerAttr(op.attributes["logical_k"]).value
@@ -60,6 +68,7 @@ def _build_dot_scaled(op, lanes, vlen, regs):
     vec_pop_f32 = ir.VectorType.get([pop_words], f32)
     vec_1xi8 = ir.VectorType.get([1], i8)
     vec_1xi32 = ir.VectorType.get([1], i32)
+
     
     def _load_block(data_bank, scale_bank, tile, kb):
         def _load_mx_words(bank, byte_offset):
@@ -96,7 +105,6 @@ def _build_dot_scaled(op, lanes, vlen, regs):
                 old = transfer_read(got.type, c_bank, at, pad_f32, True)
                 transfer_write(arith.AddFOp(old, got).result, c_bank, at, True)
 
-    queue_entries = int(subtarget.vcix["tpuv6e.queue_entries"])
     lag = max(1, queue_entries // lanes)
     
     with ir.InsertionPoint(op), op.location:
@@ -115,25 +123,31 @@ def _build_dot_scaled(op, lanes, vlen, regs):
         pending = deque()
 
         for n_panel in range(0, n_tiles, regs):
-            for kb in range(k_blocks):
+            has_upper = (n_panel + 1) < n_tiles
+            k_step = 2 if arrays >= 2 else 1
+            for kb in range(0, k_blocks, k_step):
+                dual = k_step == 2 and (kb + 1) < k_blocks
+                step = 2 if dual else 1
+                
                 # 1. Stage B weights + scales (R=2 requires prep_mx before push_mx)
-                has_upper = (n_panel + 1) < n_tiles
-                if regs > 1:
-                    up_w, up_s = _load_block(b_bank, bs_bank, n_panel + 1, kb) if has_upper else (zero_mx, zero_mx)
-                    MxuPrepMxOp(up_w, up_s, vl_mx)
-                lo_w, lo_s = _load_block(b_bank, bs_bank, n_panel, kb)
-                MxuPushMxOp(lo_w, lo_s, vl_mx)
+                for arr in range(step):
+                    if regs > 1:
+                        up_w, up_s = _load_block(b_bank, bs_bank, n_panel + 1, kb) if has_upper else (zero_mx, zero_mx)
+                        _on(MxuPrepMxOp(up_w, up_s, vl_mx), arr)
+                    lo_w, lo_s = _load_block(b_bank, bs_bank, n_panel, kb)
+                    _on(MxuPushMxOp(lo_w, lo_s, vl_mx), arr)
 
                 # 2. Stream A + scales and drain FP32 pops into C
                 for mt in range(m_tiles):
                     if len(pending) >= lag:
                         _build_pop(*pending.popleft())
                     
-                    a_w, a_s = _load_block(a_bank, as_bank, mt, kb)
-                    MxuMatmulMxOp(a_w, a_s, vl_mx, mt == 0)
+                    for arr in range(step):
+                        a_w, a_s = _load_block(a_bank, as_bank, mt, kb)
+                        _on(MxuMatmulMxOp(a_w, a_s, vl_mx, mt == 0), arr)
                     pending.append((n_panel, mt))
                     
-                while pending:
-                    _build_pop(*pending.popleft())
+        while pending:
+            _build_pop(*pending.popleft())
 
     op.erase()
