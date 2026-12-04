@@ -1,10 +1,10 @@
 """lower_matmul_mx: every pytorchsim.dot_scaled onto the matrix unit (tpu/mxu.hpp) via
 vmatprep_mx / vmatpush_mx / vmatmul_mx and vpop."""
-from curses import raw
 import sys
 
 from ... import toolchain
 from ...contract.target import MXU_REGISTERS_KEY
+from collections import deque
 
 toolchain.activate_bindings(sys.path)
 
@@ -37,6 +37,7 @@ def run(module, *, subtarget, **_):
     for op in dots:
         _build_dot_scaled(op, lanes, vlen, regs)
     return module
+
 
 def _build_dot_scaled(op, lanes, vlen, regs): 
     from mlir.dialects import arith, vector
@@ -76,7 +77,28 @@ def _build_dot_scaled(op, lanes, vlen, regs):
             _load_mx_words(data_bank, tile * k_bytes + kb * MX_BYTES),
             _load_mx_scale(scale_bank, tile * k_blocks + kb),
         )
+        
+    def _build_pop(p_n_panel, p_mt):
+        """Drain FP32 pops from the matrix unit into C's bank view."""
+        for row in range(0, lanes, pop_words):
+            m_base = p_mt * lanes + row
+            live = max(0, min(pop_words, M - m_base))
+            for half in range(regs):
+                raw = MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32).result
+                nt = p_n_panel + half
+                if nt >= n_tiles or live == 0:
+                    continue
+                got = bitcast(raw, vec_pop_f32)
+                if live < pop_words:
+                    got = vector.ExtractStridedSliceOp(
+                        ir.VectorType.get([live], f32), got, [0], [live], [1]).result
+                at = [const_index(0), const_index(nt * M + m_base)]
+                old = transfer_read(got.type, c_bank, at, pad_f32, True)
+                transfer_write(arith.AddFOp(old, got).result, c_bank, at, True)
 
+    queue_entries = int(subtarget.vcix["tpuv6e.queue_entries"])
+    lag = max(1, queue_entries // lanes)
+    
     with ir.InsertionPoint(op), op.location:
         a_bank = bank_view(a, lanes)
         as_bank = bank_view(a_scale, lanes)
@@ -89,6 +111,8 @@ def _build_dot_scaled(op, lanes, vlen, regs):
         zero_mx = vector.BroadcastOp(vec_mx_i32, zero_of(i32)).result
         vl_mx = arith.ConstantOp(i64, a64(MX_WORDS)).result
         vl_pop = arith.ConstantOp(i64, a64(pop_words)).result
+        
+        pending = deque()
 
         for n_panel in range(0, n_tiles, regs):
             for kb in range(k_blocks):
@@ -102,22 +126,14 @@ def _build_dot_scaled(op, lanes, vlen, regs):
 
                 # 2. Stream A + scales and drain FP32 pops into C
                 for mt in range(m_tiles):
+                    if len(pending) >= lag:
+                        _build_pop(*pending.popleft())
+                    
                     a_w, a_s = _load_block(a_bank, as_bank, mt, kb)
                     MxuMatmulMxOp(a_w, a_s, vl_mx, mt == 0)
+                    pending.append((n_panel, mt))
+                    
+                while pending:
+                    _build_pop(*pending.popleft())
 
-                    for row in range(0, lanes, pop_words):
-                        m_base = mt * lanes + row
-                        live = max(0, min(pop_words, M - m_base))
-                        for half in range(regs):
-                            raw = MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32).result
-                            nt = n_panel + half
-                            if nt >= n_tiles or live == 0:
-                                continue
-                            got = bitcast(raw, vec_pop_f32)
-                            if live < pop_words:
-                                got = vector.ExtractStridedSliceOp(
-                                    ir.VectorType.get([live], f32), got, [0], [live], [1]).result
-                            at = [const_index(0), const_index(nt * M + m_base)]
-                            old = transfer_read(got.type, c_bank, at, pad_f32, True)
-                            transfer_write(arith.AddFOp(old, got).result, c_bank, at, True)
     op.erase()
