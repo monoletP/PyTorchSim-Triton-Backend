@@ -14,9 +14,11 @@ from ...dialect.pytorchsim import DotScaledOp  # noqa: E402
 from .pytorchsim_tpu import MxuPrepMxOp, MxuPushMxOp, MxuMatmulMxOp, MxuPopOp  # noqa: E402
 from ...passes.utils.bank_layout import bank_view  # noqa: E402
 from ...passes.utils.ir_utils import (
-    const_index, transfer_read, transfer_write, zero_of, walk)  # noqa: E402
+    build_trip_loop, const_index, transfer_read, transfer_write, zero_of, walk)  # noqa: E402
 from ...passes.utils.vcix import bitcast, i64 as a64  # noqa: E402
 from ...passes import pass_name  # noqa: E402
+
+from ...driver.machine import ISA_MAX_LMUL
 from .lower_matmul import _on
 
 NAME = pass_name(__name__)
@@ -35,19 +37,20 @@ FORMAT_F32 = 0
 UNITS_KEY = "tpu_mxu_units"
 
 
-def run(module, *, subtarget, **_):
+def run(module, *, subtarget, lmul=None, **_):
     lanes = subtarget.vector_lanes
     vlen = subtarget.vlen_bits
     regs = int(subtarget.vcix[MXU_REGISTERS_KEY])
     queue_entries = int(subtarget.vcix["tpu_mxu_queue_entries"])
     dots = [o for o in walk(module.operation) if o.name == DotScaledOp.OPERATION_NAME]
+    pop_lmul = min(4, ISA_MAX_LMUL if lmul is None else lmul)
     arrays = int(subtarget.vcix.get(UNITS_KEY, 1))
     for op in dots:
-        _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays)
+        _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul)
     return module
 
 
-def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays): 
+def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul): 
     from mlir.dialects import arith, vector
     a, a_scale, b, b_scale, c = op.operands
     K = ir.IntegerAttr(op.attributes["logical_k"]).value
@@ -56,7 +59,7 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays):
     k_bytes, k_blocks = K // 2, K // MX_BLOCK_K
     m_tiles = (M + lanes - 1) // lanes
     n_tiles = (N + lanes - 1) // lanes
-    pop_words = vlen // 32  # 8 f32/i32 per register on tpuv6e (vlen=256)
+    pop_words = min(lanes, (vlen // 32) * pop_lmul)  # 8 f32/i32 per register on tpuv6e (vlen=256)
 
     i8 = ir.IntegerType.get_signless(8)
     i32 = ir.IntegerType.get_signless(32)
@@ -87,25 +90,28 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays):
             _load_mx_scale(scale_bank, tile * k_blocks + kb),
         )
         
-    def _build_pop(p_n_panel, p_mt):
+    def _build_pop(p_n_panel, p_mt, dual):
         """Drain FP32 pops from the matrix unit into C's bank view."""
         for row in range(0, lanes, pop_words):
             m_base = p_mt * lanes + row
             live = max(0, min(pop_words, M - m_base))
             for half in range(regs):
                 raw = MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32).result
+                raw1 = _on(MuxPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32), 1).result if dual else None
+                
                 nt = p_n_panel + half
                 if nt >= n_tiles or live == 0:
                     continue
                 got = bitcast(raw, vec_pop_f32)
+                if dual:
+                    got = arith.AddFOp(got, bitcast(raw1, vec_pop_f32)).result
                 if live < pop_words:
                     got = vector.ExtractStridedSliceOp(
                         ir.VectorType.get([live], f32), got, [0], [live], [1]).result
                 at = [const_index(0), const_index(nt * M + m_base)]
                 old = transfer_read(got.type, c_bank, at, pad_f32, True)
                 transfer_write(arith.AddFOp(old, got).result, c_bank, at, True)
-
-    lag = max(1, queue_entries // lanes)
+                
     
     with ir.InsertionPoint(op), op.location:
         a_bank = bank_view(a, lanes)
@@ -120,6 +126,8 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays):
         vl_mx = arith.ConstantOp(i64, a64(MX_WORDS)).result
         vl_pop = arith.ConstantOp(i64, a64(pop_words)).result
         
+        lag = max(1, queue_entries // lanes)
+        
         pending = deque()
 
         for n_panel in range(0, n_tiles, regs):
@@ -132,9 +140,9 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays):
                 # 1. Stage B weights + scales (R=2 requires prep_mx before push_mx)
                 for arr in range(step):
                     if regs > 1:
-                        up_w, up_s = _load_block(b_bank, bs_bank, n_panel + 1, kb) if has_upper else (zero_mx, zero_mx)
+                        up_w, up_s = _load_block(b_bank, bs_bank, n_panel + 1, kb + arr) if has_upper else (zero_mx, zero_mx)
                         _on(MxuPrepMxOp(up_w, up_s, vl_mx), arr)
-                    lo_w, lo_s = _load_block(b_bank, bs_bank, n_panel, kb)
+                    lo_w, lo_s = _load_block(b_bank, bs_bank, n_panel, kb + arr)
                     _on(MxuPushMxOp(lo_w, lo_s, vl_mx), arr)
 
                 # 2. Stream A + scales and drain FP32 pops into C
@@ -143,9 +151,9 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays):
                         _build_pop(*pending.popleft())
                     
                     for arr in range(step):
-                        a_w, a_s = _load_block(a_bank, as_bank, mt, kb)
+                        a_w, a_s = _load_block(a_bank, as_bank, mt, kb + arr)
                         _on(MxuMatmulMxOp(a_w, a_s, vl_mx, mt == 0), arr)
-                    pending.append((n_panel, mt))
+                    pending.append((n_panel, mt, dual))
                     
         while pending:
             _build_pop(*pending.popleft())
