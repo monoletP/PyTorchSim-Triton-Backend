@@ -1,5 +1,5 @@
 """lower_matmul_mx: every pytorchsim.dot_scaled onto the matrix unit (tpu/mxu.hpp) via
-vmatprep_mx / vmatpush_mx / vmatmul_mx and vpop."""
+vmatprep_mx / vmatpush_mx / vmatmul_mx / vmatscale_mx and vpop."""
 import sys
 
 from ... import toolchain
@@ -11,7 +11,7 @@ toolchain.activate_bindings(sys.path)
 import mlir.ir as ir  # noqa: E402
 
 from ...dialect.pytorchsim import DotScaledOp  # noqa: E402
-from .pytorchsim_tpu import MxuPrepMxOp, MxuPushMxOp, MxuMatmulMxOp, MxuPopOp  # noqa: E402
+from .pytorchsim_tpu import MxuScaleMxOp, MxuPrepMxOp, MxuPushMxOp, MxuMatmulMxOp, MxuPopOp  # noqa: E402
 from ...passes.utils.bank_layout import bank_view  # noqa: E402
 from ...passes.utils.ir_utils import (
     build_trip_loop, const_index, transfer_read, transfer_write, zero_of, walk)  # noqa: E402
@@ -30,6 +30,7 @@ MARKERS = FORBIDS
 MX_BLOCK_K, MX_WORDS = 32, 4
 MX_BYTES = MX_WORDS * 4
 FORMAT_F32 = 0
+SCALE_W_LO, SCALE_W_HI, SCALE_A = 0, 1, 2
 
 
 # Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
@@ -50,7 +51,7 @@ def run(module, *, subtarget, lmul=None, **_):
     return module
 
 
-def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul): 
+def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
     from mlir.dialects import arith, vector
     a, a_scale, b, b_scale, c = op.operands
     K = ir.IntegerAttr(op.attributes["logical_k"]).value
@@ -61,34 +62,31 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
     n_tiles = (N + lanes - 1) // lanes
     pop_words = min(lanes, (vlen // 32) * pop_lmul)  # 8 f32/i32 per register on tpuv6e (vlen=256)
 
+    max_blocks = max(1, min(2, (vlen // 32) // MX_WORDS))
+    block_sizes = tuple(range(1, max_blocks + 1))
+
     i8 = ir.IntegerType.get_signless(8)
     i32 = ir.IntegerType.get_signless(32)
     i64 = ir.IntegerType.get_signless(64)
     f32 = ir.F32Type.get()
-    vec_mx_i8 = ir.VectorType.get([MX_BYTES], i8)
-    vec_mx_i32 = ir.VectorType.get([MX_WORDS], i32)
+    vec_mx_i8 = {b: ir.VectorType.get([b * MX_BYTES], i8) for b in block_sizes}
+    vec_mx_i32 = {b: ir.VectorType.get([b * MX_WORDS], i32) for b in block_sizes}
+    vec_tile_scale_i8 = ir.VectorType.get([k_blocks], i8)
     vec_pop_i32 = ir.VectorType.get([pop_words], i32)
     vec_pop_f32 = ir.VectorType.get([pop_words], f32)
-    vec_1xi8 = ir.VectorType.get([1], i8)
-    vec_1xi32 = ir.VectorType.get([1], i32)
 
-    
-    def _load_block(data_bank, scale_bank, tile, kb):
-        def _load_mx_words(bank, byte_offset):
-            """Load 16 packed E2M1 bytes (K=32 block) from one lane's i8 bank as vector<4xi32>."""
-            raw = transfer_read(vec_mx_i8, bank, [const_index(0), const_index(byte_offset)], pad_i8, True)
-            return vector.BitCastOp(vec_mx_i32, raw).result
+    def _push_tile_scale(scale_bank, tile, kind, num_arrays):
+        """Load all `k_blocks` E8M0 scale bytes of one tile once and push into MXU scale buffers."""
+        scales = transfer_read(vec_tile_scale_i8, scale_bank,
+                               [const_index(0), const_index(tile * k_blocks)], pad_i8, True)
+        for arr in range(num_arrays):
+            _on(MxuScaleMxOp(scales, a64(kind), vl_scale), arr)
 
-        def _load_mx_scale(scale_bank, offset):
-            """Load 1 E8M0 scale byte from one lane's i8 bank into word 0 low byte of vector<4xi32>."""
-            raw = transfer_read(vec_1xi8, scale_bank, [const_index(0), const_index(offset)], pad_i8, True)
-            word = arith.ExtUIOp(vec_1xi32, raw).result
-            return vector.InsertStridedSliceOp(word, zero_mx, [0], [1]).result
-        
-        return (
-            _load_mx_words(data_bank, tile * k_bytes + kb * MX_BYTES),
-            _load_mx_scale(scale_bank, tile * k_blocks + kb),
-        )
+    def _load_mx_words(bank, tile, kb, blocks):
+        """Load `blocks` packed E2M1 blocks (16 bytes each) from one lane's i8 bank as i32 words."""
+        raw = transfer_read(vec_mx_i8[blocks], bank,
+                            [const_index(0), const_index(tile * k_bytes + kb * MX_BYTES)], pad_i8, True)
+        return vector.BitCastOp(vec_mx_i32[blocks], raw).result
         
     def _build_pop(p_n_panel, p_mt, dual):
         """Drain FP32 pops from the matrix unit into C's bank view."""
@@ -130,34 +128,43 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
 
         pad_i8 = zero_of(i8)
         pad_f32 = zero_of(f32)
-        zero_mx = vector.BroadcastOp(vec_mx_i32, zero_of(i32)).result
-        vl_mx = arith.ConstantOp(i64, a64(MX_WORDS)).result
+        zero_mx = {b: vector.BroadcastOp(vec_mx_i32[b], zero_of(i32)).result for b in block_sizes}
+        vl_mx = {b: arith.ConstantOp(i64, a64(b * MX_WORDS)).result for b in block_sizes}
+        vl_scale = arith.ConstantOp(i64, a64(k_blocks)).result
         vl_pop = arith.ConstantOp(i64, a64(pop_words)).result
-        
+
         lag = max(1, queue_entries // lanes)
+        chunks = [(kb, min(max_blocks, k_blocks - kb)) for kb in range(0, k_blocks, max_blocks)]
+        kb_consts = {kb: arith.ConstantOp(i64, a64(kb)).result for kb, _ in chunks}
         k_step = 2 if arrays >= 2 else 1
-        used_dual = k_step == 2 and k_blocks >= 2
-        
+        used_dual = k_step == 2 and len(chunks) >= 2
+        active_arrays = 2 if used_dual else 1
+
         pending = deque()
 
         for n_panel in range(0, n_tiles, regs):
             has_upper = (n_panel + 1) < n_tiles
+            if regs > 1 and has_upper:
+                _push_tile_scale(bs_bank, n_panel + 1, SCALE_W_HI, active_arrays)
+            _push_tile_scale(bs_bank, n_panel, SCALE_W_LO, active_arrays)
             for mt in range(m_tiles):
                 if len(pending) >= lag:
                     _build_pop(*pending.popleft())
-                for kb in range(0, k_blocks, k_step):
-                    step = 2 if (k_step == 2 and (kb + 1) < k_blocks) else 1
-                    
+                _push_tile_scale(as_bank, mt, SCALE_A, active_arrays)
+                for ci in range(0, len(chunks), k_step):
+                    step = 2 if (k_step == 2 and (ci + 1) < len(chunks)) else 1
                     for arr in range(step):
+                        kb, blocks = chunks[ci + arr]
+                        kb_val = kb_consts[kb]
                         if regs > 1:
-                            up_w, up_s = _load_block(b_bank, bs_bank, n_panel + 1, kb + arr) if has_upper else (zero_mx, zero_mx)
-                            _on(MxuPrepMxOp(up_w, up_s, vl_mx), arr)
-                        lo_w, lo_s = _load_block(b_bank, bs_bank, n_panel, kb + arr)
-                        _on(MxuPushMxOp(lo_w, lo_s, vl_mx), arr)
+                            up_w = _load_mx_words(b_bank, n_panel + 1, kb, blocks) if has_upper else zero_mx[blocks]
+                            _on(MxuPrepMxOp(up_w, kb_val, vl_mx[blocks]), arr)
+                        lo_w = _load_mx_words(b_bank, n_panel, kb, blocks)
+                        _on(MxuPushMxOp(lo_w, kb_val, vl_mx[blocks]), arr)
 
-                        a_w, a_s = _load_block(a_bank, as_bank, mt, kb + arr)
-                        mm_op = _on(MxuMatmulMxOp(a_w, a_s, vl_mx, True), arr)
-                        if (kb + arr + k_step) < k_blocks:
+                        a_w = _load_mx_words(a_bank, mt, kb, blocks)
+                        mm_op = _on(MxuMatmulMxOp(a_w, kb_val, vl_mx[blocks], True), arr)
+                        if (ci + arr + k_step) < len(chunks):
                             mm_op.operation.attributes["hold"] = ir.UnitAttr.get()
 
                 pending.append((n_panel, mt, used_dual))

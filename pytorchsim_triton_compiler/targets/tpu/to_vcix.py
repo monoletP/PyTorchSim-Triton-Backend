@@ -7,6 +7,7 @@ ADD = 8         # a vpop that adds the next array's rows (vpop.add of mxu0 and m
 LATCH = 4       # a vmatmul that first makes the staged weights the active
 MX_LATCH = 0x10 # a vmatmul_mx that first makes the staged weights active, at rd[4] (rd[2:0] the array)
 MX_HOLD = 0x08  # a vmatmul_mx that accumulates in-MXU without emitting to output queues, at rd[3]
+MX_SCALE_SHIFT = 3 # the shift of the MXU scale kind (0 W_LO, 1 W_HI, 2 A) into the immediate's rd[4:3]
 FIRST_HALF, SECOND_HALF = 0x08, 0x10    # which half of the depth a vmatpush stages, at [4:3]
 # An mxu op's `format` is the immediate's [1:0], with E5M2_RD set for the E5M2 of format 2: that bit is the
 # instruction's rd[4] (rd[3:0] the array), the immediate having no bit left for it.
@@ -172,15 +173,25 @@ def _mxu(opcode, imm):
                                                                | _array(op))})
 
 
+def _mxu_scale_mx(op):
+    """MXU MXFP4 scale push (examples/tpu/mxu.hpp): vmatscale_mx is sf.vc.xv opcode 3;
+    vs2 holds E8M0 scale bytes (sew=8), rd[4:3] is buffer kind (0 W_LO, 1 W_HI, 2 A), rd[2:0] is array."""
+    scales, vl = op.operands
+    field = (_int(op.attributes["kind"]) << MX_SCALE_SHIFT) | _array(op)
+    _intrinsic(op, "llvm.riscv.sf.vc.xv.se", [_const(_int_attr(64, 3)), _const(_int_attr(64, field)),
+                                               scales, _const(_int_attr(64, 0)), vl])
+
+
 def _mxu_mx(opcode, has_latch=False):
-    """MXU MXFP4 (examples/tpu/mxu.hpp): vmatmul_mx, vmatpush_mx, vmatprep_mx are sf.vc.vv opcodes 0, 1, 2;
-    vs2 holds 4 packed E2M1 words, vs1 holds the E8M0 scale, rd[3:0] is the array and rd[4] is MX_LATCH."""
+    """MXU MXFP4 (examples/tpu/mxu.hpp): vmatmul_mx, vmatpush_mx, vmatprep_mx are sf.vc.xv opcodes 0, 1, 2;
+    vs2 holds 4 or 8 packed E2M1 words, rs1 holds scalar scale offset, rd[2:0] is array, rd[3] hold, rd[4] latch."""
     def _encode(op):
-        words, scales, vl = op.operands
+        words, scale_off, vl = op.operands
         field = (MX_LATCH if has_latch and _bool(op.attributes["latch"]) else 0) | _array(op)
         if has_latch and "hold" in op.attributes:
             field |= MX_HOLD
-        _intrinsic(op, "llvm.riscv.sf.vc.vv.se", [_const(_int_attr(64, opcode)), _const(_int_attr(64, field)), words, scales, vl])
+        _intrinsic(op, "llvm.riscv.sf.vc.xv.se", [_const(_int_attr(64, opcode)), _const(_int_attr(64, field)),
+                                                   words, scale_off, vl])
     return _encode
 
 
@@ -255,6 +266,7 @@ TO_VCIX = {
     "pytorchsim_tpu.mxu.prep": _mxu(2, _prep_imm),
     "pytorchsim_tpu.mxu.push": _mxu(1, _push_imm),
     "pytorchsim_tpu.mxu.matmul": _mxu(0, _matmul_imm),
+    "pytorchsim_tpu.mxu.scale_mx": _mxu_scale_mx,
     "pytorchsim_tpu.mxu.prep_mx": _mxu_mx(2),
     "pytorchsim_tpu.mxu.push_mx": _mxu_mx(1),
     "pytorchsim_tpu.mxu.matmul_mx": _mxu_mx(0, has_latch=True),

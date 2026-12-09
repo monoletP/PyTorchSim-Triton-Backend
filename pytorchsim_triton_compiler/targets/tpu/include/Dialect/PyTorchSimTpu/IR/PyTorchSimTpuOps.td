@@ -122,21 +122,27 @@ def PyTorchSimTpu_MxuPopOp : PyTorchSimTpu_Op<"mxu.pop"> {
   let results = (outs AnyVectorOfAnyRank:$rows);
 }
 
+def PyTorchSimTpu_MxuScaleMxOp : PyTorchSimTpu_Op<"mxu.scale_mx"> {
+  let summary = "Loads E8M0 scale bytes per lane into an MXU scale buffer (vmatscale_mx; kind: 0 W_LO, 1 W_HI, 2 A).";
+  let arguments = (ins AnyVectorOfAnyRank:$scales, I64Attr:$kind, AnyTypeOf<[I32, I64]>:$vl,
+                       OptionalAttr<I64Attr>:$array);
+}
+
 def PyTorchSimTpu_MxuPrepMxOp : PyTorchSimTpu_Op<"mxu.prep_mx"> {
-  let summary = "Holds the upper N-column half of an MXFP4 weight block and its E8M0 scales (vmatprep_mx).";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyVectorOfAnyRank:$scales, AnyTypeOf<[I32, I64]>:$vl,
+  let summary = "Holds the upper N-column half of an MXFP4 weight block (vmatprep_mx), reading scales at `scale_offset`.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$scale_offset, AnyTypeOf<[I32, I64]>:$vl,
                        OptionalAttr<I64Attr>:$array);
 }
 
 def PyTorchSimTpu_MxuPushMxOp : PyTorchSimTpu_Op<"mxu.push_mx"> {
-  let summary = "Stages a K=32 MXFP4 weight block and its E8M0 scales (vmatpush_mx).";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyVectorOfAnyRank:$scales, AnyTypeOf<[I32, I64]>:$vl,
+  let summary = "Stages a K=32/64 MXFP4 weight block (vmatpush_mx), reading scales at `scale_offset`.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$scale_offset, AnyTypeOf<[I32, I64]>:$vl,
                        OptionalAttr<I64Attr>:$array);
 }
 
 def PyTorchSimTpu_MxuMatmulMxOp : PyTorchSimTpu_Op<"mxu.matmul_mx"> {
-  let summary = "Computes a K=32 MXFP4 block with per-row E8M0 scales (vmatmul_mx); `latch` makes staged weights active.";
-  let arguments = (ins AnyVectorOfAnyRank:$words, AnyVectorOfAnyRank:$scales, AnyTypeOf<[I32, I64]>:$vl, BoolAttr:$latch,
+  let summary = "Computes a K=32/64 MXFP4 block (vmatmul_mx) with scales at `scale_offset`; `latch` makes staged weights active.";
+  let arguments = (ins AnyVectorOfAnyRank:$words, AnyTypeOf<[I32, I64]>:$scale_offset, AnyTypeOf<[I32, I64]>:$vl, BoolAttr:$latch,
                        OptionalAttr<I64Attr>:$array);
 }
 
