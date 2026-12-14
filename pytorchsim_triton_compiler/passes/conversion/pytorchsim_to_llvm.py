@@ -352,6 +352,12 @@ def _escaped_globals(module, access):
     return out
 
 
+def _clobbers_memory(op):
+    from mlir.ir import StringAttr
+    return (op.name == "llvm.inline_asm" and "constraints" in op.attributes
+            and "~{memory}" in StringAttr(op.attributes["constraints"]).value)
+
+
 def forward_spad_values(module):
     """A read of a scratchpad place written or read before it in the same block, with nothing between that
     may touch that global, takes that value; a write a later one replaces unread, and every write of a global
@@ -362,6 +368,7 @@ def forward_spad_values(module):
         a = _spad_access(o)
         if a is not None:
             access[o] = a
+    all_globals = {a[0] for a in access.values()}
     escaped = _escaped_globals(module, access)
 
     def scan(block):
@@ -369,7 +376,7 @@ def forward_spad_values(module):
         known, pending, seen = {}, {}, set()
         for o in list(block.operations):
             o = o.operation
-            inner = set()
+            inner = set(all_globals) if _clobbers_memory(o) else set()
             for region in o.regions:
                 for b in region.blocks:
                     inner |= scan(b)
