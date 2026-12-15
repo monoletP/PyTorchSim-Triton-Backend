@@ -11,7 +11,7 @@ toolchain.activate_bindings(sys.path)
 
 import mlir.ir as ir  # noqa: E402
 
-from ...dialect.pytorchsim import is_bank_view, is_retyped_view, is_target_op  # noqa: E402
+from ...dialect.pytorchsim import DotScaledOp, is_bank_view, is_retyped_view, is_target_op  # noqa: E402
 from ...passes.utils import matmul as mm  # noqa: E402
 from . import pack as lib_pack  # noqa: E402
 from . import mxu  # noqa: E402
@@ -255,7 +255,7 @@ def _facts(op, before, lanes, vlen, grid):
                   before is not None and _follows(before, op))
 
 
-def _peel_k_loops(module):
+def _peel_k_loops(module, ops=mm.MATMUL_OPS):
     """Every scf.for whose body holds a matmul that carries C from trip to trip (_carries), of
     constant bounds and no loop-carried values, with its first trip and its last taken out of it:
     a kernel that walks K in blocks (Inductor's mm template, acc += dot over K) then has a dot
@@ -266,7 +266,7 @@ def _peel_k_loops(module):
     from mlir.dialects import arith
     from ...passes.utils.ir_utils import loop_bounds, trip_count, walk
     loops = [o for o in walk(module.operation) if o.name == "scf.for"
-             and any(_carries(x.operation) for x in o.regions[0].blocks[0].operations)]
+             and any(_carries(x.operation, ops) for x in o.regions[0].blocks[0].operations)]
     for loop in loops:
         trips = trip_count(loop)
         if trips is None or trips < 2 or len(loop.results) or len(loop.operands) > 3:
@@ -301,11 +301,11 @@ def _peel_k_loops(module):
                         y.operands[k] = at.result
 
 
-def _carries(op):
+def _carries(op, ops=mm.MATMUL_OPS):
     """Whether `op` is a matmul whose C one trip of its loop hands to the next: nothing in the loop
     body before it writes C (a loop that fills its C each trip, as one over N windows does, has
     nothing to take apart)."""
-    return op.name in mm.MATMUL_OPS and mxu.last_writer(op, op.operands[2]) is None
+    return op.name in ops and mxu.last_writer(op, op.operands[-1]) is None
 
 
 def _clone_trip(loop, value, ip):
@@ -393,22 +393,26 @@ def _zero_init(op, lanes, vlen):
     """mxu's proof that C holds zero over every element the pops touch -- here all of C: its last writer
     in the block is a zero-splat store nest over them. None otherwise. pytorchsim-bufferize fills a zero C
     again before each dot that takes it, so none is copied in."""
-    C = op.operands[2]
-    if (any(mxu.buffer_root(v) == mxu.buffer_root(C) for v in op.operands[:2])
+    C = op.operands[-1]
+    if (any(mxu.buffer_root(v) == mxu.buffer_root(C) for v in op.operands[:-1])
             or not mxu.is_plain(C)):
         return None
-    elt = ir.MemRefType(op.operands[0].type).element_type
-    if not _pack(elt):
-        return None
-    words = vlen // 32
-    rows = words * _pack(elt)
-    M, N, K = mm.get_mnk(op)
-    if M % rows:
-        return None
-    runs = mxu.runs_of([n * M + m * rows + i for n in range(-(-N // lanes))
-                      for m in range(M // rows) for i in range(0, rows, words)], words)
-    if runs is None:
-        return None
+    if op.name == DotScaledOp.OPERATION_NAME:
+        N, M = ir.MemRefType(C.type).shape
+        runs = [(0, -(-N // lanes) * M)]
+    else:
+        elt = ir.MemRefType(op.operands[0].type).element_type
+        if not _pack(elt):
+            return None
+        words = vlen // 32
+        rows = words * _pack(elt)
+        M, N, K = mm.get_mnk(op)
+        if M % rows:
+            return None
+        runs = mxu.runs_of([n * M + m * rows + i for n in range(-(-N // lanes))
+                          for m in range(M // rows) for i in range(0, rows, words)], words)
+        if runs is None:
+            return None
     writer = mxu.last_writer(op.operation, C)
     if writer is None:
         return None

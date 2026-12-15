@@ -19,7 +19,8 @@ from ...passes.utils.vcix import bitcast, i64 as a64  # noqa: E402
 from ...passes import pass_name  # noqa: E402
 
 from ...driver.machine import ISA_MAX_LMUL
-from .lower_matmul import _on
+from . import mxu
+from .lower_matmul import _on, _peel_k_loops, _zero_init, UNITS_KEY
 
 NAME = pass_name(__name__)
 
@@ -33,33 +34,29 @@ FORMAT_F32 = 0
 SCALE_W_LO, SCALE_W_HI, SCALE_A = 0, 1, 2
 
 
-# Arrays of the unit: with two, a dot's K pairs go to them by twos and one pop takes both sums, or its N pairs by
-# twos where that leaves each array less of the dot (_spread), as the v6e gives each array half the panels.
-UNITS_KEY = "tpu_mxu_units"
-
-
 def run(module, *, subtarget, lmul=None, **_):
-    lanes = subtarget.vector_lanes
-    vlen = subtarget.vlen_bits
+    lanes, vlen = subtarget.vector_lanes, subtarget.vlen_bits
     regs = int(subtarget.vcix[MXU_REGISTERS_KEY])
     queue_entries = int(subtarget.vcix["tpu_mxu_queue_entries"])
+    _peel_k_loops(module, FORBIDS)
     dots = [o for o in walk(module.operation) if o.name == DotScaledOp.OPERATION_NAME]
+    inits = [_zero_init(o, lanes, vlen) for o in dots]
+    dead = mxu.dead_initializers([i for i in inits if i is not None])
     pop_lmul = min(4, ISA_MAX_LMUL if lmul is None else lmul)
     arrays = int(subtarget.vcix.get(UNITS_KEY, 1))
-    for op in dots:
-        _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul)
+    for op, init in zip(dots, inits):
+        _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul, zero_c=(init is not None))
+    for nest in dead:
+        nest.erase()
     return module
 
 
-def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
+def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul, zero_c=False):
     from mlir.dialects import arith, vector
-    a, a_scale, b, b_scale, c = op.operands
+    N, M = ir.MemRefType(op.operands[4].type).shape
     K = ir.IntegerAttr(op.attributes["logical_k"]).value
-    c_shape = list(ir.MemRefType(c.type).shape)  # [N, M] (N on axis 0 = lanes)
-    N, M = c_shape[0], c_shape[1]
     k_bytes, k_blocks = K // 2, K // MX_BLOCK_K
-    m_tiles = (M + lanes - 1) // lanes
-    n_tiles = (N + lanes - 1) // lanes
+    m_tiles, n_tiles = -(-M // lanes), -(-N // lanes)
     pop_words = min(lanes, (vlen // 32) * pop_lmul)  # 8 f32/i32 per register on tpuv6e (vlen=256)
 
     max_blocks = max(1, min(2, (vlen // 32) // MX_WORDS))
@@ -88,26 +85,24 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
                             [const_index(0), const_index(tile * k_bytes + kb * MX_BYTES)], pad_i8, True)
         return vector.BitCastOp(vec_mx_i32[blocks], raw).result
         
-    def _build_pop(p_n_panel, p_mt, dual):
+    def _build_pop(p_n_panel, p_mt):
         """Drain FP32 pops from the matrix unit into C's bank view."""
         def _emit_step(m_base, live):
             for half in range(regs):
-                raw = MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32).result
-                raw1 = _on(MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32), 1).result if dual else None
+                raw = _on(MxuPopOp(vec_pop_i32, vl_pop, bool(half), FORMAT_F32), 0, dual).result
                 nt = p_n_panel + half
                 if nt >= n_tiles or live == 0:
                     continue
                 got = bitcast(raw, vec_pop_f32)
-                if dual:
-                    got = arith.AddFOp(got, bitcast(raw1, vec_pop_f32)).result
                 if live < pop_words:
                     got = vector.ExtractStridedSliceOp(
                         ir.VectorType.get([live], f32), got, [0], [live], [1]).result
                 off = (const_index(nt * M + m_base) if isinstance(m_base, int)
                        else arith.AddIOp(const_index(nt * M), m_base).result)
                 at = [const_index(0), off]
-                old = transfer_read(got.type, c_bank, at, pad_f32, True)
-                transfer_write(arith.AddFOp(old, got).result, c_bank, at, True)
+                if not zero_c:
+                    got = arith.AddFOp(transfer_read(got.type, c_bank, at, pad_f32, True), got).result
+                transfer_write(got, c_bank, at, True)
 
         if p_mt * lanes + lanes <= M:
             iv, inner = build_trip_loop(ir.InsertionPoint.current, lanes // pop_words)
@@ -120,11 +115,7 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
                 _emit_step(m_base, max(0, min(pop_words, M - m_base)))
 
     with ir.InsertionPoint(op), op.location:
-        a_bank = bank_view(a, lanes)
-        as_bank = bank_view(a_scale, lanes)
-        b_bank = bank_view(b, lanes)
-        bs_bank = bank_view(b_scale, lanes)
-        c_bank = bank_view(c, lanes)
+        a_bank, as_bank, b_bank, bs_bank, c_bank = (bank_view(x, lanes) for x in op.operands)
 
         pad_i8 = zero_of(i8)
         pad_f32 = zero_of(f32)
@@ -136,21 +127,20 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
         lag = max(1, queue_entries // lanes)
         chunks = [(kb, min(max_blocks, k_blocks - kb)) for kb in range(0, k_blocks, max_blocks)]
         kb_consts = {kb: arith.ConstantOp(i64, a64(kb)).result for kb, _ in chunks}
-        k_step = 2 if arrays >= 2 else 1
-        used_dual = k_step == 2 and len(chunks) >= 2
-        active_arrays = 2 if used_dual else 1
+        dual = arrays >= 2 and len(chunks) >= 2
+        k_step = 2 if dual else 1
 
         pending = deque()
 
         for n_panel in range(0, n_tiles, regs):
             has_upper = (n_panel + 1) < n_tiles
             if regs > 1 and has_upper:
-                _push_tile_scale(bs_bank, n_panel + 1, SCALE_W_HI, active_arrays)
-            _push_tile_scale(bs_bank, n_panel, SCALE_W_LO, active_arrays)
+                _push_tile_scale(bs_bank, n_panel + 1, SCALE_W_HI, k_step)
+            _push_tile_scale(bs_bank, n_panel, SCALE_W_LO, k_step)
             for mt in range(m_tiles):
                 if len(pending) >= lag:
                     _build_pop(*pending.popleft())
-                _push_tile_scale(as_bank, mt, SCALE_A, active_arrays)
+                _push_tile_scale(as_bank, mt, SCALE_A, k_step)
                 for ci in range(0, len(chunks), k_step):
                     step = 2 if (k_step == 2 and (ci + 1) < len(chunks)) else 1
                     for arr in range(step):
@@ -167,7 +157,7 @@ def _build_dot_scaled(op, lanes, vlen, regs, queue_entries, arrays, pop_lmul):
                         if (ci + arr + k_step) < len(chunks):
                             mm_op.operation.attributes["hold"] = ir.UnitAttr.get()
 
-                pending.append((n_panel, mt, used_dual))
+                pending.append((n_panel, mt))
                     
         while pending:
             _build_pop(*pending.popleft())
